@@ -1,0 +1,204 @@
+name: Smart CMS — CI/CD Pipeline
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+
+env:
+  AWS_REGION: ap-south-1
+  ECR_REGISTRY: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.ap-south-1.amazonaws.com
+  BACKEND_IMAGE: smart-cms-backend
+  FRONTEND_IMAGE: smart-cms-frontend
+
+jobs:
+  # ── Backend Tests ──────────────────────────────────────────────────────────
+  backend-test:
+    name: Backend Tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: smartcms_test
+          POSTGRES_USER: smartcms
+          POSTGRES_PASSWORD: smartcms123
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+          cache: 'maven'
+
+      - name: Run backend tests
+        working-directory: backend
+        run: ./mvnw test -B
+        env:
+          POSTGRES_URL: jdbc:postgresql://localhost:5432/smartcms_test
+          POSTGRES_USER: smartcms
+          POSTGRES_PASSWORD: smartcms123
+          JWT_SECRET: dGVzdC1qd3Qtc2VjcmV0LWtleS1mb3ItY2ktY2Qtb25seS0yNTZiaXQ=
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-test-reports
+          path: backend/target/surefire-reports/
+
+  # ── Frontend Tests ─────────────────────────────────────────────────────────
+  frontend-test:
+    name: Frontend Lint & Type Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install deps
+        working-directory: frontend
+        run: npm ci
+
+      - name: Type check
+        working-directory: frontend
+        run: npx tsc --noEmit
+
+      - name: Lint
+        working-directory: frontend
+        run: npm run lint
+
+  # ── Build & Push Docker Images ─────────────────────────────────────────────
+  build-and-push:
+    name: Build & Push Images
+    runs-on: ubuntu-latest
+    needs: [backend-test, frontend-test]
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop'
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Set image tags
+        run: |
+          echo "IMAGE_TAG=${GITHUB_SHA::8}" >> $GITHUB_ENV
+          echo "BRANCH_TAG=${GITHUB_REF_NAME}" >> $GITHUB_ENV
+
+      - name: Build & push backend
+        working-directory: backend
+        run: |
+          docker build -t $ECR_REGISTRY/$BACKEND_IMAGE:$IMAGE_TAG \
+                       -t $ECR_REGISTRY/$BACKEND_IMAGE:$BRANCH_TAG \
+                       -t $ECR_REGISTRY/$BACKEND_IMAGE:latest .
+          docker push $ECR_REGISTRY/$BACKEND_IMAGE --all-tags
+
+      - name: Build & push frontend
+        working-directory: frontend
+        run: |
+          docker build \
+            --build-arg NEXT_PUBLIC_API_URL=${{ secrets.NEXT_PUBLIC_API_URL }} \
+            --build-arg NEXT_PUBLIC_WS_URL=${{ secrets.NEXT_PUBLIC_WS_URL }} \
+            -t $ECR_REGISTRY/$FRONTEND_IMAGE:$IMAGE_TAG \
+            -t $ECR_REGISTRY/$FRONTEND_IMAGE:$BRANCH_TAG \
+            -t $ECR_REGISTRY/$FRONTEND_IMAGE:latest .
+          docker push $ECR_REGISTRY/$FRONTEND_IMAGE --all-tags
+
+      - name: Output image tags
+        run: |
+          echo "::notice title=Images Built::Backend: $ECR_REGISTRY/$BACKEND_IMAGE:$IMAGE_TAG"
+          echo "::notice title=Images Built::Frontend: $ECR_REGISTRY/$FRONTEND_IMAGE:$IMAGE_TAG"
+
+  # ── Deploy to Production ───────────────────────────────────────────────────
+  deploy-production:
+    name: Deploy to Production (EC2)
+    runs-on: ubuntu-latest
+    needs: build-and-push
+    if: github.ref == 'refs/heads/main'
+    environment:
+      name: production
+      url: https://app.smartcms.com
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set image tag
+        run: echo "IMAGE_TAG=${GITHUB_SHA::8}" >> $GITHUB_ENV
+
+      - name: Deploy via SSH
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ec2-user
+          key: ${{ secrets.EC2_SSH_KEY }}
+          envs: IMAGE_TAG,ECR_REGISTRY,BACKEND_IMAGE,FRONTEND_IMAGE,AWS_REGION
+          script: |
+            # Login to ECR
+            aws ecr get-login-password --region $AWS_REGION | \
+              docker login --username AWS --password-stdin $ECR_REGISTRY
+
+            # Pull latest images
+            docker pull $ECR_REGISTRY/$BACKEND_IMAGE:$IMAGE_TAG
+            docker pull $ECR_REGISTRY/$FRONTEND_IMAGE:$IMAGE_TAG
+
+            # Update docker-compose with new tags
+            cd /opt/smartcms
+            export BACKEND_TAG=$IMAGE_TAG
+            export FRONTEND_TAG=$IMAGE_TAG
+            export ECR_REGISTRY=$ECR_REGISTRY
+
+            # Rolling update with zero downtime
+            docker-compose pull
+            docker-compose up -d --no-deps --scale backend=2 backend
+            sleep 30
+            docker-compose up -d --no-deps backend
+            docker-compose up -d --no-deps frontend
+            docker-compose up -d nginx
+
+            # Cleanup old images
+            docker image prune -f
+
+            echo "Deployment complete: $IMAGE_TAG"
+
+      - name: Health check
+        run: |
+          sleep 30
+          response=$(curl -s -o /dev/null -w "%{http_code}" https://app.smartcms.com/api/actuator/health)
+          if [ "$response" != "200" ]; then
+            echo "Health check failed: $response"
+            exit 1
+          fi
+          echo "Health check passed: $response"
+
+      - name: Notify deployment
+        if: always()
+        uses: 8398a7/action-slack@v3
+        with:
+          status: ${{ job.status }}
+          text: "SmartCMS deployed: ${{ env.IMAGE_TAG }} → Production"
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK }}
